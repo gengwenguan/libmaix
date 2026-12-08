@@ -376,6 +376,23 @@ fn route(
     }
 
     let result = match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/api/device-certificates") => Routed::Response(
+            Response::json(state.device_certificates.as_ref().map(|client| client.snapshot())
+                .unwrap_or_else(|| json!({"status":{"state":"state_save_failed"}}))).header("Cache-Control", "no-store"),
+        ),
+        ("POST", "/api/device-certificates") => {
+            if !same_origin(request) {
+                return Routed::Response(Response::text(403, "origin not allowed"));
+            }
+            let settings = serde_json::from_slice(&request.body)
+                .map_err(anyhow::Error::from)
+                .and_then(|settings| state.device_certificates.as_ref()
+                    .context("certificate client unavailable")?.configure(settings));
+            Routed::Response(match settings {
+                Ok(_) => Response::json(state.device_certificates.as_ref().unwrap().snapshot()).header("Cache-Control", "no-store"),
+                Err(error) => Response::text(400, error.to_string()),
+            })
+        }
         ("GET", "/api/webrtc/status") => Routed::Response(Response::json(state.webrtc.status())),
         ("GET", "/api/camera-hub/status") => {
             Routed::Response(Response::json(state.remote_hub.status()))

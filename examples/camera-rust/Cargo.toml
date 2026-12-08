@@ -9,12 +9,17 @@ base64 = "0.22"
 bytes = "1.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 libc = "0.2"
+rcgen = "0.13.2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha1 = "0.10"
 sha2 = "0.10"
 tokio = { version = "1.45", features = ["rt", "sync", "time"] }
 webrtc = { git = "https://github.com/gengwenguan/webrtc", rev = "a91689c3dd237ea48a0ce5a827a69d3807420a5c" }
+webpki-roots = "1"
+x509-parser = "0.18"
 
 [build-dependencies]
 cc = "1.2"

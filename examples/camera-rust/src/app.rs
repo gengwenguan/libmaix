@@ -87,6 +87,7 @@ pub struct AppState {
     pub webrtc: Arc<WebRtcService>,
     pub remote_hub: RemoteHub,
     pub tls: Arc<crate::tls::TlsService>,
+    pub device_certificates: Option<crate::device_certificates::DeviceCertificates>,
     pub web_auth: WebAuth,
     _mqtt: MqttReporter,
     _cleaner: RecordCleaner,
@@ -130,6 +131,10 @@ impl AppState {
         let talk = TalkService::new(engine.clone());
         let webrtc = Arc::new(WebRtcService::start(webrtc_media, engine.clone())?);
         let tls = crate::tls::TlsService::load(&runtime_dir);
+        let device_certificates = match crate::device_certificates::DeviceCertificates::start(&runtime_dir, tls.clone()) {
+            Ok(client) => Some(client),
+            Err(_) => { eprintln!("Certificate client initialization failed; check private runtime state"); None }
+        };
         let remote_hub = RemoteHub::start(
             config.clone(),
             remote_hub_media,
@@ -171,6 +176,7 @@ impl AppState {
             webrtc,
             remote_hub,
             tls,
+            device_certificates,
             web_auth,
             _mqtt: mqtt,
             _cleaner: cleaner,

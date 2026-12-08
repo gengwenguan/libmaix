@@ -485,6 +485,31 @@
                 </div>
             </fieldset>
 
+            <fieldset class="cfg-section wide" id="deviceCertificateCard" hidden>
+                <legend>域名与 HTTPS（可选增强）</legend>
+                <div class="hint">填写 Hub 接入信息后，自动登记域名、同步 DNS 并安装和续期证书。私钥保存在本设备。</div>
+                <div class="cfg-row">
+                    <label>Hub HTTPS 地址
+                        <input type="url" id="certHubUrl" maxlength="512" placeholder="https://hub.example.com:8443">
+                    </label>
+                </div>
+                <div class="cfg-row">
+                    <label>专用证书管理 Token
+                        <input type="password" id="certToken" maxlength="1024" autocomplete="new-password" placeholder="从 Hub 的 DDNS 页面复制">
+                    </label>
+                </div>
+                <div class="cfg-row">
+                    <label>子域名标签
+                        <input type="text" id="certSubdomain" maxlength="63" placeholder="camera-01">
+                    </label>
+                    <span class="hint-inline" id="certDomain">主域由 Hub 自动提供</span>
+                </div>
+                <div class="hint" id="certStatus" aria-live="polite"></div>
+                <div class="cfg-row">
+                    <button id="certSave" type="button">保存域名配置</button>
+                    <button id="certClear" type="button" class="btn-quiet">停止同步</button>
+                </div>
+            </fieldset>
             <fieldset class="cfg-section wide">
                 <legend>MQTT IPv6 上报（公网 IPv6 变化时推送）</legend>
                 <div class="cfg-row">
