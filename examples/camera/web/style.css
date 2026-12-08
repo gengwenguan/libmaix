@@ -219,7 +219,7 @@ button:disabled, .button.disabled { opacity: .42; cursor: not-allowed; transform
     background: rgba(5, 14, 22, .25);
 }
 .toolbar-label { padding-left: 7px; color: var(--text-3); font-size: 12px; }
-input[type="text"], input[type="number"], input[type="date"], select {
+input[type="text"], input[type="url"], input[type="password"], input[type="number"], input[type="date"], select {
     min-height: 38px;
     padding: 7px 10px;
     border: 1px solid var(--line-strong);
@@ -614,7 +614,7 @@ video { display: block; width: 100%; background: #020609; }
 .cfg-row label { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 10px; }
 .cfg-row .toggle-label { justify-content: flex-start; }
 .cfg-row input[type="number"] { width: 110px; }
-.cfg-row input[type="text"], .cfg-row select { width: min(220px, 100%); }
+.cfg-row input[type="text"], .cfg-row input[type="url"], .cfg-row input[type="password"], .cfg-row select { width: min(220px, 100%); }
 .hint-inline { color: var(--text-3); font-size: 11px; }
 .cfg-section > .hint { display: block; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
 
@@ -712,7 +712,7 @@ video { display: block; width: 100%; background: #020609; }
     .pane-subtitle { display: none; }
     .live-side { grid-template-columns: 1fr; }
     .live-controls { grid-template-columns: 1fr; }
-    button, .button, input[type="text"], input[type="number"], input[type="date"], select {
+    button, .button, input[type="text"], input[type="url"], input[type="password"], input[type="number"], input[type="date"], select {
         min-height: 42px;
     }
     .pb-toolbar, .album-toolbar { align-items: stretch; }
@@ -727,7 +727,7 @@ video { display: block; width: 100%; background: #020609; }
     .cfg-actions .row { display: grid; grid-template-columns: 1fr 1fr; }
     .cfg-row { grid-template-columns: 1fr; gap: 4px; }
     .cfg-row label { width: 100%; }
-    .cfg-row input[type="text"], .cfg-row input[type="number"], .cfg-row select {
+    .cfg-row input[type="text"], .cfg-row input[type="url"], .cfg-row input[type="password"], .cfg-row input[type="number"], .cfg-row select {
         width: min(58vw, 220px);
     }
     .hint-inline { padding-left: 0; }

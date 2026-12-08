@@ -269,13 +269,16 @@ fn frame_link_loop(
                     return Ok(());
                 }
                 if last_hello.elapsed() >= Duration::from_secs(10) {
-                    let hello = json!({
+                    let mut hello = json!({
                         "type": "hello",
                         "firmware": env!("CARGO_PKG_VERSION"),
                         "ipv6": netinfo::global_ipv6(&latest.mqtt_iface),
                         "last_photo": snapshot.latest_camera_hub_source_name(),
                         "certificate": { "protocol": 1, "bundle_sha256": tls.hash() },
                     });
+                    if tls.modern() {
+                        hello.as_object_mut().unwrap().remove("certificate");
+                    }
                     websocket.send_text(&hello.to_string())?;
                     last_hello = Instant::now();
                 }

@@ -47,3 +47,25 @@ pub fn addresses(ipv6_interface: &str) -> (String, String) {
 pub fn global_ipv6(interface: &str) -> String {
     addresses(interface).1
 }
+
+/// Linux IFA_F_TEMPORARY / DADFAILED / DEPRECATED / TENTATIVE are not usable device identities.
+pub fn stable_addresses() -> anyhow::Result<Vec<Ipv6Addr>> {
+    Ok(parse_stable_addresses(&std::fs::read_to_string("/proc/net/if_inet6")?))
+}
+
+pub(crate) fn parse_stable_addresses(text: &str) -> Vec<Ipv6Addr> {
+    text.lines().filter_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() != 6 || fields[0].len() != 32 {
+            return None;
+        }
+        let address = Ipv6Addr::from(u128::from_str_radix(fields[0], 16).ok()?);
+        let prefix = u32::from_str_radix(fields[2], 16).ok()?;
+        let flags = u32::from_str_radix(fields[4], 16).ok()?;
+        if prefix != 64 || flags & (0x01 | 0x08 | 0x20 | 0x40) != 0
+            || address.segments()[0] & 0xe000 != 0x2000 {
+            return None;
+        }
+        Some(address)
+    }).collect()
+}

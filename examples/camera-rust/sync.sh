@@ -18,7 +18,7 @@ TOOLCHAIN_DIR="/opt/toolchain-sunxi-musl/toolchain/bin"
 RUST_TARGET="armv7-unknown-linux-musleabihf"
 LOCAL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CAMERA_LOCAL_DIR="$(cd "${LOCAL_DIR}/../camera" && pwd)"
-WEBRTC_LOCAL_DIR="$(cd "${LOCAL_DIR}/../../../github/webrtc" && pwd)"
+WEBRTC_LOCAL_DIR="${WEBRTC_LOCAL_DIR:-}"
 
 SSH_COMPAT_OPTS="-o StrictHostKeyChecking=no \
                  -o UserKnownHostsFile=/dev/null \
@@ -50,13 +50,39 @@ rsync_common=(
 )
 
 do_sync() {
-    local webrtc_revision
-    webrtc_revision=$(git -C "${WEBRTC_LOCAL_DIR}" rev-parse HEAD)
+    local candidate webrtc_revision
+    # 独立源码目录可选；缺失时复用 Cargo 下载的同一固定版本。
+    # 延迟到同步时查找，status/log/switch/run 不需要本地 WebRTC 源码。
+    if [ -z "${WEBRTC_LOCAL_DIR}" ]; then
+        candidate="${LOCAL_DIR}/../../../github/webrtc"
+        if [ -d "${candidate}" ]; then
+            WEBRTC_LOCAL_DIR="${candidate}"
+        else
+            for candidate in "${CARGO_HOME:-${HOME}/.cargo}"/git/checkouts/webrtc-*/"${WEBRTC_REV:0:7}"; do
+                if [ -f "${candidate}/webrtc/Cargo.toml" ] &&
+                   [ "$(git -C "${candidate}" rev-parse HEAD 2>/dev/null)" = "${WEBRTC_REV}" ]; then
+                    WEBRTC_LOCAL_DIR="${candidate}"
+                    break
+                fi
+            done
+        fi
+    fi
+    if [ -z "${WEBRTC_LOCAL_DIR}" ] || [ ! -f "${WEBRTC_LOCAL_DIR}/webrtc/Cargo.toml" ]; then
+        err "找不到固定版本的 webrtc-rs 本地源码或 Cargo 缓存"
+        err "请在 camera-rust 目录执行 cargo fetch，或设置 WEBRTC_LOCAL_DIR=/绝对路径/webrtc"
+        return 1
+    fi
+    WEBRTC_LOCAL_DIR="$(cd "${WEBRTC_LOCAL_DIR}" && pwd)"
+    webrtc_revision=$(git -C "${WEBRTC_LOCAL_DIR}" rev-parse HEAD) || {
+        err "WebRTC 源码目录不是有效的 Git checkout: ${WEBRTC_LOCAL_DIR}"
+        return 1
+    }
     if [ "${webrtc_revision}" != "${WEBRTC_REV}" ]; then
         err "本地 webrtc-rs 版本不匹配: ${webrtc_revision}"
         err "期望固定版本: ${WEBRTC_REV}"
-        exit 1
+        return 1
     fi
+    log "使用 webrtc-rs 源码: ${WEBRTC_LOCAL_DIR}"
 
     log "同步 camera-rust -> ${BUILD_HOST}:${BUILD_DIR}"
     rsync "${rsync_common[@]}" \

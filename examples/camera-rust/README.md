@@ -3,6 +3,8 @@
 `camera-rust` 是最新 [camera](../camera) 的 Rust 迁移版本，保持相同的浏览器前端、
 HTTP API、WebSocket 媒体协议、录像格式和板端目录布局。
 
+统一证书接入的配置、密钥迁移和验收说明见 [域名与 HTTPS 接入](docs/device-certificates.md)。
+
 ## 设计边界
 
 项目采用窄 FFI 的混合架构：
@@ -255,6 +257,17 @@ cd examples/camera-rust
 3. 使用 hard-float musl target 编译 Rust
 4. 组装 `dist/camera_rust` 与 `dist/camera_cpp`
 5. 复制 `lib/web/cert/prompt/mem_watchdog.sh`
+
+同步脚本不要求本地一定存在独立的 `work/github/webrtc` 仓库。源码查找顺序为：
+
+1. 显式指定的 `WEBRTC_LOCAL_DIR`
+2. 旧布局中的 `work/github/webrtc`
+3. Cargo 的 Git checkout 缓存（默认 `~/.cargo/git/checkouts`，支持 `CARGO_HOME`）
+
+无论使用哪个目录，脚本都会校验完整提交号与 `Cargo.toml` 的固定版本一致。
+本地没有源码或缓存时，可先在 `camera-rust` 目录执行 `cargo fetch`；
+已有源码位于其他目录时，可执行 `WEBRTC_LOCAL_DIR=/绝对路径/webrtc ./sync.sh`。
+`status/log/switch/run/clean` 不需要本地 WebRTC 源码。
 
 手工构建环境：
 

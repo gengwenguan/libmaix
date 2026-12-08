@@ -3,6 +3,7 @@ pub mod app;
 pub mod auth;
 pub mod cleaner;
 pub mod config;
+pub mod device_certificates;
 pub mod http;
 pub mod hub;
 pub mod io;

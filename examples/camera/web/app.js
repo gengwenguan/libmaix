@@ -3318,6 +3318,7 @@
 
     function initSettings() {
         cfgInited = true;
+        initDeviceCertificates();
         for (const id of cfgIds) cfgEl[id] = document.getElementById(id);
         document.getElementById('cfgReload').addEventListener('click', async () => {
             if (cfgDirty && !await askConfirm('重新加载会丢弃尚未保存的设置，是否继续？')) {
@@ -3333,6 +3334,70 @@
             setConfigStatus('有未保存更改', 'busy');
         });
         loadConfig();
+    }
+
+    function initDeviceCertificates() {
+        const card = document.getElementById('deviceCertificateCard');
+        const hub = document.getElementById('certHubUrl');
+        const token = document.getElementById('certToken');
+        const subdomain = document.getElementById('certSubdomain');
+        const status = document.getElementById('certStatus');
+        const domain = document.getElementById('certDomain');
+        if (!card) return;
+        const renderStatus = value => {
+            const s = value.status || {};
+            const labels = {
+                idle: '尚未配置', pending: '正在登记或等待签发', installed: '证书已安装',
+                ready: 'HTTPS 证书正常', install_failed: '安装失败，将自动重试',
+                certificate_validation_failed: '证书校验失败，将自动重试',
+                state_save_failed: '保存状态失败，将自动重试', error: '同步失败，将自动重试',
+                authorization_required: 'Token 已失效，请更新后保存',
+            };
+            let summary = labels[s.state] || '等待同步';
+            if (['ready', 'installed'].includes(s.state) && !value.https_active) summary = 'HTTPS 证书当前不可用';
+            if (value.https_active && !['ready', 'installed'].includes(s.state)) summary += ' · 现有 HTTPS 证书仍有效';
+            status.textContent = summary + (s.error ? ' · ' + s.error : '') +
+                (s.management_error ? ' · 签发或续期异常：' + s.management_error +
+                    (s.retry_at_epoch ? ' · 下次尝试：' + new Date(s.retry_at_epoch * 1000).toLocaleString() : '') : '');
+            domain.textContent = s.domain ? '完整域名：' + s.domain : '主域由 Hub 自动提供';
+        };
+        const load = async (fields) => {
+            try {
+                const response = await fetch('/api/device-certificates', { cache: 'no-store' });
+                if (!response.ok) return; // Shared C++ UI has no CSR endpoint.
+                const value = await response.json();
+                card.hidden = false;
+                if (fields) {
+                    hub.value = value.hub_url || '';
+                    subdomain.value = value.subdomain || '';
+                    token.value = '';
+                    token.placeholder = value.token_configured ? '已保存，留空保持原 Token' : '从 Hub 的 DDNS 页面复制';
+                }
+                renderStatus(value);
+            } catch (error) { status.textContent = '暂时无法读取域名配置'; }
+        };
+        const save = async (clear) => {
+            const button = document.getElementById(clear ? 'certClear' : 'certSave');
+            button.disabled = true;
+            try {
+                const response = await fetch('/api/device-certificates', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        hub_url: clear ? '' : hub.value.trim(),
+                        token: clear ? '' : token.value.trim(),
+                        subdomain: clear ? '' : subdomain.value.trim(),
+                    }),
+                });
+                if (!response.ok) throw new Error(await response.text());
+                await load(true);
+            } catch (error) { status.textContent = '保存失败：' + error.message; }
+            finally { button.disabled = false; }
+        };
+        document.getElementById('certSave').addEventListener('click', () => save(false));
+        document.getElementById('certClear').addEventListener('click', () => save(true));
+        card.addEventListener('input', event => event.stopPropagation());
+        load(true);
+        setInterval(() => { if (!panes.settings.hidden && !document.hidden) load(false); }, 30000);
     }
     window.addEventListener('beforeunload', ev => {
         if (!cfgDirty) return;
