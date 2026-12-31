@@ -878,32 +878,47 @@ fn login_page(invalid: bool) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>登录 - 设备监控台</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261231">
 <style>
-:root{{color-scheme:light;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}}
+:root{{--bg:#071019;--surface:#101e2a;--surface-2:#142634;--line:rgba(162,208,214,.18);--text:#eef6f7;--muted:#8fa5b0;--accent:#36c7b4;--accent-strong:#5be0cd;--accent-ink:#031c18;--danger:#ff7a82;color-scheme:dark;font-family:Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}}
 *{{box-sizing:border-box}}
-body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#f3f5f7;color:#17212b}}
-main{{width:min(360px,calc(100% - 32px));padding:28px;background:#fff;border:1px solid #d9e0e6;border-radius:8px;box-shadow:0 12px 30px rgba(23,33,43,.12)}}
-h1{{margin:0 0 6px;font-size:24px;letter-spacing:0}}
-p{{margin:0 0 22px;color:#5d6975}}
-label{{display:block;margin:14px 0 6px;font-size:14px;font-weight:600}}
-input{{width:100%;height:42px;padding:0 11px;border:1px solid #b8c2cc;border-radius:6px;font:inherit}}
-input:focus{{outline:2px solid #1677ff;outline-offset:1px;border-color:#1677ff}}
-button{{width:100%;height:42px;margin-top:20px;border:0;border-radius:6px;background:#1677ff;color:#fff;font:600 15px inherit;cursor:pointer}}
-.error{{margin:12px 0 0;color:#b42318;font-size:14px}}
+body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(circle at 20% 0%,rgba(54,199,180,.14),transparent 45%),var(--bg);color:var(--text)}}
+main{{width:min(380px,100%);padding:28px;background:var(--surface);border:1px solid var(--line);border-radius:16px;box-shadow:0 24px 64px rgba(0,0,0,.48)}}
+.brand{{display:flex;align-items:center;gap:12px;margin-bottom:22px}}
+.mark{{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,rgba(54,199,180,.28),rgba(54,199,180,.06));border:1px solid rgba(54,199,180,.42);display:grid;place-items:center}}
+.mark svg{{width:22px;height:22px;stroke:var(--accent);fill:none;stroke-width:1.8}}
+h1{{margin:0;font-size:20px;letter-spacing:-.01em}}
+.sub{{margin:2px 0 0;color:var(--muted);font-size:12px}}
+label{{display:block;margin:14px 0 6px;font-size:13px;font-weight:600;color:var(--muted)}}
+.pw{{position:relative}}
+input{{width:100%;height:42px;padding:0 12px;border:1px solid var(--line);border-radius:9px;background:var(--surface-2);color:var(--text);font:15px inherit;outline:none}}
+.pw input{{padding-right:56px}}
+input:focus{{border-color:var(--accent);box-shadow:0 0 0 3px rgba(54,199,180,.18)}}
+.pw button{{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:auto;height:30px;margin:0;padding:0 8px;border:0;background:transparent;color:var(--muted);font:600 12px inherit;cursor:pointer}}
+.pw button:hover{{color:var(--text)}}
+.submit{{width:100%;height:42px;margin-top:20px;border:0;border-radius:9px;background:var(--accent);color:var(--accent-ink);font:700 15px inherit;cursor:pointer}}
+.submit:hover{{background:var(--accent-strong)}}
+.error{{margin:12px 0 0;color:var(--danger);font-size:13px}}
 </style>
 </head>
 <body>
 <main>
-<h1>设备监控台</h1>
-<p>登录后访问设备管理功能</p>
+<div class="brand">
+<span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 4v3M12 17v3M4 12h3M17 12h3"/></svg></span>
+<div><h1>设备监控台</h1><p class="sub">Edge Camera Console</p></div>
+</div>
 <form method="post" action="/api/auth/login">
 <label for="username">用户名</label>
 <input id="username" name="username" autocomplete="username" required autofocus>
 <label for="password">密码</label>
+<div class="pw">
 <input id="password" name="password" type="password" autocomplete="current-password" required>
+<button type="button" onclick="var p=document.getElementById('password');var s=p.type==='password';p.type=s?'text':'password';this.textContent=s?'隐藏':'显示';">显示</button>
+</div>
 {error}
-<button type="submit">登录</button>
+<button class="submit" type="submit">登录</button>
 </form>
 </main>
 </body>

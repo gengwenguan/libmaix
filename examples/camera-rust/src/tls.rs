@@ -22,10 +22,13 @@ struct Loaded {
     not_after_epoch: u64,
 }
 
+const MIN_SYNCED_EPOCH_SECS: u64 = 1_700_000_000;
+
 pub struct TlsService {
     directory: PathBuf,
     loaded: RwLock<Option<Loaded>>,
     install_lock: Mutex<()>,
+    last_reload_attempt: Mutex<Option<std::time::Instant>>,
 }
 
 pub fn bundle_hash(chain: &str, key: &str) -> String {
@@ -58,35 +61,11 @@ impl TlsService {
             directory: runtime.join("state/tls"),
             loaded: RwLock::new(None),
             install_lock: Mutex::new(()),
+            last_reload_attempt: Mutex::new(None),
         });
         let result = (|| -> Result<()> {
             fs::create_dir_all(&service.directory)?;
-            let cache = service.directory.join("bundle.json");
-            if cache.is_file() {
-                let bundle: CertificateUpdate = serde_json::from_slice(&fs::read(cache)?)?;
-                service.install(&bundle)?;
-                return Ok(());
-            }
-            let managed = service.directory.join("fullchain.pem");
-            let (cert, key) = if managed.is_file() {
-                (managed, service.directory.join("private.key"))
-            } else {
-                (
-                    runtime.join("cert/server.crt"),
-                    runtime.join("cert/server.key"),
-                )
-            };
-            if !cert.is_file() || !key.is_file() {
-                return Ok(());
-            }
-            let chain = fs::read_to_string(cert)?;
-            let key = fs::read_to_string(key)?;
-            service.install(&CertificateUpdate {
-                bundle_sha256: bundle_hash(&chain, &key),
-                chain,
-                key,
-            })?;
-            Ok(())
+            service.load_from_disk_in_place(runtime)
         })();
         if let Err(error) = result {
             eprintln!("TLS startup load failed: {error:#}");
@@ -94,13 +73,87 @@ impl TlsService {
         service
     }
 
+    fn load_from_disk_in_place(&self, runtime: &Path) -> Result<()> {
+        let cache = self.directory.join("bundle.json");
+        let (cert_path, key_path, chain, key, expected_hash) = if cache.is_file() {
+            let bundle: CertificateUpdate = serde_json::from_slice(&fs::read(&cache)?)?;
+            let cert_path = self.directory.join("fullchain.pem");
+            let key_path = self.directory.join("private.key");
+            if !cert_path.is_file() || !key_path.is_file() {
+                let _ = self.install(&bundle)?;
+                return Ok(());
+            }
+            (cert_path, key_path, bundle.chain, bundle.key, bundle.bundle_sha256)
+        } else {
+            let managed = self.directory.join("fullchain.pem");
+            let (cert_path, key_path) = if managed.is_file() && self.directory.join("private.key").is_file() {
+                (managed, self.directory.join("private.key"))
+            } else {
+                (
+                    runtime.join("cert/server.crt"),
+                    runtime.join("cert/server.key"),
+                )
+            };
+            if !cert_path.is_file() || !key_path.is_file() {
+                return Ok(());
+            }
+            let chain = fs::read_to_string(&cert_path)?;
+            let key = fs::read_to_string(&key_path)?;
+            let hash = bundle_hash(&chain, &key);
+            (cert_path, key_path, chain, key, hash)
+        };
+        if chain.len() + key.len() > 64 * 1024 || bundle_hash(&chain, &key) != expected_hash {
+            bail!("certificate bundle size/hash mismatch");
+        }
+        let not_after_epoch = certificate_expiry(&chain, epoch_seconds())?;
+        let candidate = Arc::new(
+            TlsContext::new(&cert_path.to_string_lossy(), &key_path.to_string_lossy())
+                .context("load existing TLS certificate and key")?,
+        );
+        *self.loaded.write().unwrap() = Some(Loaded {
+            context: candidate,
+            hash: expected_hash,
+            not_after_epoch,
+        });
+        Ok(())
+    }
+
     pub fn current(&self) -> Option<Arc<TlsContext>> {
-        self.loaded
+        let now = epoch_seconds();
+        if let Some(ctx) = self
+            .loaded
             .read()
             .unwrap()
             .as_ref()
-            .filter(|loaded| loaded.not_after_epoch > epoch_seconds())
+            .filter(|loaded| now < MIN_SYNCED_EPOCH_SECS || loaded.not_after_epoch > now)
             .map(|loaded| loaded.context.clone())
+        {
+            return Some(ctx);
+        }
+        if now >= MIN_SYNCED_EPOCH_SECS {
+            let should_retry = {
+                let mut last = self.last_reload_attempt.lock().unwrap();
+                if last.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(10)) {
+                    *last = Some(std::time::Instant::now());
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_retry {
+                if let Some(runtime) = self.directory.parent().and_then(Path::parent) {
+                    let _ = self.load_from_disk_in_place(runtime);
+                }
+                return self
+                    .loaded
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|loaded| loaded.not_after_epoch > now)
+                    .map(|loaded| loaded.context.clone());
+            }
+        }
+        None
     }
 
     pub fn hash(&self) -> String {
@@ -222,7 +275,10 @@ fn certificate_expiry(chain: &str, now: u64) -> Result<u64> {
     let leaf = pem.parse_x509()?;
     let start = leaf.validity().not_before.timestamp();
     let end = leaf.validity().not_after.timestamp();
-    if start > now as i64 || end <= now as i64 || end <= start {
+    if end <= start {
+        bail!("certificate validity window is invalid");
+    }
+    if now >= MIN_SYNCED_EPOCH_SECS && (start > now as i64 || end <= now as i64) {
         bail!("certificate expired or not yet valid");
     }
     Ok(end as u64)

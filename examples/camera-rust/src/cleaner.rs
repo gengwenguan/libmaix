@@ -82,22 +82,31 @@ fn is_stopped(stop: &StopSignal) -> bool {
 
 fn sweep(root: &Path, config: &RuntimeConfig, recorder: &Recorder) -> Result<()> {
     fs::create_dir_all(root)?;
-    sweep_expired(root, config.int("record_retain_days", 7).clamp(1, 365))?;
+    let current_path = recorder.current_path();
+    sweep_expired(
+        root,
+        config.int("record_retain_days", 7).clamp(1, 365),
+        &current_path,
+    )?;
     sweep_quota(
         root,
         config
             .u64("record_max_bytes", 16 * 1024 * 1024 * 1024)
             .clamp(64 * 1024 * 1024, 512 * 1024 * 1024 * 1024),
-        &recorder.current_path(),
+        &current_path,
     )
 }
 
-fn sweep_expired(root: &Path, retain_days: i64) -> Result<()> {
+fn sweep_expired(root: &Path, retain_days: i64, current: &Path) -> Result<()> {
     let today = (Utc::now() + ChronoDuration::hours(8)).date_naive();
     let cutoff = today - ChronoDuration::days(retain_days);
+    let active_dir = current.parent();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         if !entry.path().is_dir() {
+            continue;
+        }
+        if active_dir.is_some_and(|dir| dir == entry.path()) {
             continue;
         }
         let name = entry.file_name();
@@ -136,6 +145,11 @@ fn sweep_quota(root: &Path, maximum: u64, current: &Path) -> Result<()> {
             if let Ok(metadata) = fs::metadata(&index) {
                 fs::remove_file(index)?;
                 total = total.saturating_sub(metadata.len());
+            }
+        }
+        if let Some(parent) = path.parent() {
+            if parent != root {
+                let _ = fs::remove_dir(parent);
             }
         }
         eprintln!("record cleaner removed {}", path.display());

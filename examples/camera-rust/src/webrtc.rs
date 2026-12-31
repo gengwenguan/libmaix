@@ -109,6 +109,7 @@ enum Command {
     Close {
         response: std_mpsc::SyncSender<()>,
     },
+    CleanupExpired(u64),
     Shutdown,
 }
 
@@ -138,11 +139,12 @@ pub struct WebRtcService {
 
 impl WebRtcService {
     pub fn start(media: Arc<WebRtcMedia>, engine: Arc<NativeEngine>) -> Result<Self> {
-        let (commands, receiver) = mpsc::channel(4);
+        let (commands, receiver) = mpsc::channel(8);
         let state = Arc::new(AtomicU8::new(State::Idle as u8));
         let active = Arc::new(AtomicBool::new(false));
         let state_for_thread = state.clone();
         let active_for_thread = active.clone();
+        let sender_for_thread = commands.clone();
         let handle = thread::Builder::new()
             .name("webrtc-runtime".to_owned())
             .stack_size(512 * 1024)
@@ -153,6 +155,7 @@ impl WebRtcService {
                 match runtime {
                     Ok(runtime) => runtime.block_on(command_loop(
                         receiver,
+                        sender_for_thread,
                         media,
                         engine,
                         state_for_thread,
@@ -221,6 +224,7 @@ impl Drop for WebRtcService {
 }
 
 struct Session {
+    id: u64,
     peer: Arc<RTCPeerConnection>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -238,12 +242,14 @@ impl Session {
 
 async fn command_loop(
     mut commands: mpsc::Receiver<Command>,
+    sender: mpsc::Sender<Command>,
     media: Arc<WebRtcMedia>,
     engine: Arc<NativeEngine>,
     state: Arc<AtomicU8>,
     active: Arc<AtomicBool>,
 ) {
     let mut session: Option<Session> = None;
+    let mut next_session_id = 1u64;
     while let Some(command) = commands.recv().await {
         match command {
             Command::Offer { sdp, response } => {
@@ -252,7 +258,11 @@ async fn command_loop(
                 }
                 active.store(false, Ordering::Release);
                 state.store(State::Negotiating as u8, Ordering::Release);
+                let session_id = next_session_id;
+                next_session_id = next_session_id.wrapping_add(1);
                 match create_session(
+                    session_id,
+                    sender.clone(),
                     sdp,
                     media.clone(),
                     engine.clone(),
@@ -281,6 +291,15 @@ async fn command_loop(
                 state.store(State::Idle as u8, Ordering::Release);
                 let _ = response.send(());
             }
+            Command::CleanupExpired(session_id) => {
+                if session.as_ref().is_some_and(|existing| existing.id == session_id) {
+                    if let Some(existing) = session.take() {
+                        existing.close(&media, &engine).await;
+                    }
+                    active.store(false, Ordering::Release);
+                    state.store(State::Failed as u8, Ordering::Release);
+                }
+            }
             Command::Shutdown => break,
         }
     }
@@ -290,6 +309,8 @@ async fn command_loop(
 }
 
 async fn create_session(
+    session_id: u64,
+    commands: mpsc::Sender<Command>,
     offer_sdp: String,
     media: Arc<WebRtcMedia>,
     engine: Arc<NativeEngine>,
@@ -397,6 +418,7 @@ async fn create_session(
                 state_for_peer.store(State::Failed as u8, Ordering::Release);
                 media_for_peer.detach();
                 engine_for_peer.set_webrtc_active(false);
+                let _ = commands.try_send(Command::CleanupExpired(session_id));
             }
             _ => {}
         }
@@ -471,6 +493,7 @@ async fn create_session(
 
     Ok((
         Session {
+            id: session_id,
             peer,
             tasks: vec![video_task, audio_task, video_rtcp_task, audio_rtcp_task],
         },

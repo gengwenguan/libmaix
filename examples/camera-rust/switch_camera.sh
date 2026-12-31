@@ -55,7 +55,7 @@ printf '%s\n' "$variant" > "$APP_DIR/active_variant.tmp"
 mv "$APP_DIR/active_variant.tmp" "$APP_DIR/active_variant"
 
 cd "$APP_DIR"
-(trap "" HUP; CAMERA_VARIANT="$variant" ./start_app.sh </dev/null >camera.log 2>&1) &
+(trap "" HUP; CAMERA_VARIANT="$variant" ./start_app.sh </dev/null >>camera.log 2>&1) &
 sleep 3
 
 pid=$(pidof camera 2>/dev/null || true)

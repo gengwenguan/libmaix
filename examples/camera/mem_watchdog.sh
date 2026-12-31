@@ -89,7 +89,8 @@ log() {
 
 # 读 camera 当前 VmData（kB）；进程不存在则返回空
 read_vmdata() {
-    P=$(pidof camera)
+    set -- $(pidof camera 2>/dev/null)
+    P="$1"
     [ -z "$P" ] && return 1
     awk '/^VmData/{print $2}' /proc/"$P"/status 2>/dev/null
 }

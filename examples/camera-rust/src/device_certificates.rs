@@ -95,6 +95,7 @@ impl DeviceCertificates {
         let worker_tls = tls.clone();
         let worker = thread::Builder::new()
             .name("camera-csr-sync".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 certificate_loop(worker_state, worker_path, worker_tls);
             })?;
@@ -164,12 +165,7 @@ fn certificate_loop(
     path: std::path::PathBuf,
     tls: Arc<TlsService>,
 ) {
-    let client = Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build();
+    let mut client: Option<Result<Client, reqwest::Error>> = None;
     let mut next = Instant::now();
     let mut observed_generation = u64::MAX;
     let mut observed_addresses = Vec::new();
@@ -181,19 +177,28 @@ fn certificate_loop(
         }
         let saved = guard.saved.clone();
         let generation = guard.generation;
-        drop(guard);
         if blocked_generation != Some(generation) {
             blocked_generation = None;
         }
+        if saved.settings.hub_url.is_empty() || blocked_generation.is_some() {
+            drop(state.1.wait(guard).unwrap());
+            continue;
+        }
+        drop(guard);
         let addresses = netinfo::stable_addresses().unwrap_or_default();
         let changed = generation != observed_generation || addresses != observed_addresses;
         observed_generation = generation;
         observed_addresses = addresses.clone();
-        if !saved.settings.hub_url.is_empty()
-            && blocked_generation.is_none()
-            && (changed || Instant::now() >= next)
-        {
-            let result = client
+        if changed || Instant::now() >= next {
+            let active_client = client.get_or_insert_with(|| {
+                Client::builder()
+                    .https_only(true)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(20))
+                    .build()
+            });
+            let result = active_client
                 .as_ref()
                 .map_err(|_| anyhow::anyhow!("https_client_failed"))
                 .and_then(|client| synchronize(client, &saved, &addresses, &tls));

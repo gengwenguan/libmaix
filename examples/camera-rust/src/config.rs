@@ -48,6 +48,8 @@ pub struct AppConfig {
     pub camera_hub_url: String,
     pub camera_hub_follow_board_prefix: bool,
     pub camera_hub_device_id: String,
+    #[serde(default)]
+    pub camera_hub_link_token: String,
 }
 
 impl Default for AppConfig {
@@ -92,6 +94,7 @@ impl Default for AppConfig {
             camera_hub_url: "http://mi6.gwghome.site".to_owned(),
             camera_hub_follow_board_prefix: false,
             camera_hub_device_id: "v831cam".to_owned(),
+            camera_hub_link_token: String::new(),
         }
     }
 }
@@ -137,6 +140,13 @@ impl AppConfig {
         if self.camera_hub_device_id.is_empty() {
             self.camera_hub_device_id = "v831cam".to_owned();
         }
+        self.camera_hub_link_token = self
+            .camera_hub_link_token
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(256)
+            .collect();
     }
 }
 
@@ -182,6 +192,7 @@ struct ConfigPatch {
     camera_hub_url: Option<String>,
     camera_hub_follow_board_prefix: Option<bool>,
     camera_hub_device_id: Option<String>,
+    camera_hub_link_token: Option<String>,
 }
 
 impl ConfigPatch {
@@ -233,6 +244,7 @@ impl ConfigPatch {
             camera_hub_url,
             camera_hub_follow_board_prefix,
             camera_hub_device_id,
+            camera_hub_link_token,
         );
     }
 }
@@ -387,6 +399,7 @@ impl RuntimeConfig {
             "mqtt_iface" => value.mqtt_iface.clone(),
             "camera_hub_url" => value.camera_hub_url.clone(),
             "camera_hub_device_id" => value.camera_hub_device_id.clone(),
+            "camera_hub_link_token" => value.camera_hub_link_token.clone(),
             _ => default.to_owned(),
         }
     }

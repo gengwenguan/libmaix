@@ -170,7 +170,7 @@ do_push() {
              # killall by script name misses old watchdog instances.
              for proc in /proc/[0-9]*; do
                  [ -r "\$proc/cmdline" ] || continue
-                 cmd=\$(cat "\$proc/cmdline" 2>/dev/null)
+                 cmd=\$(tr '\0' ' ' < "\$proc/cmdline" 2>/dev/null || true)
                  cwd=\$(readlink "\$proc/cwd" 2>/dev/null)
                  case "\$cwd" in
                      /root/maix_dist)

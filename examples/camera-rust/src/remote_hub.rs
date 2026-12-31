@@ -20,8 +20,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
-const FRAME_QUEUE_ITEMS: usize = 512;
-const FRAME_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const FRAME_QUEUE_ITEMS: usize = 96;
+const FRAME_QUEUE_BYTES: usize = 1024 * 1024;
 
 const FRAME_H264: u8 = 1;
 const FRAME_AAC: u8 = 2;
@@ -70,6 +70,7 @@ struct FramePacket {
 
 pub struct HubMediaInput {
     config: Arc<RuntimeConfig>,
+    connected: AtomicBool,
     state: Mutex<MediaQueueState>,
     ready: Condvar,
 }
@@ -78,6 +79,7 @@ impl HubMediaInput {
     pub fn new(config: Arc<RuntimeConfig>) -> Arc<Self> {
         Arc::new(Self {
             config,
+            connected: AtomicBool::new(false),
             state: Mutex::new(MediaQueueState {
                 frames: VecDeque::with_capacity(FRAME_QUEUE_ITEMS),
                 frame_bytes: 0,
@@ -89,6 +91,24 @@ impl HubMediaInput {
 
     pub fn is_requested(&self) -> bool {
         remote_media_requested(&self.config.current())
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Release);
+        if !connected {
+            self.clear();
+        }
+    }
+
+    fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.frames.clear();
+        state.frame_bytes = 0;
+        self.ready.notify_all();
     }
 
     pub fn push_h264(&self, data: &[u8], pts_us: i64, is_key: bool) {
@@ -114,7 +134,7 @@ impl HubMediaInput {
     }
 
     fn push_encoded_bytes(&self, kind: u8, flags: u16, pts_us: i64, data: Bytes) {
-        if !self.is_requested() || data.is_empty() {
+        if !self.is_requested() || !self.is_connected() || data.is_empty() {
             return;
         }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -262,17 +282,25 @@ fn frame_link_loop(
         let current = config.current();
         if !remote_media_requested(&current) {
             engine.set_remote_video_active(false);
-            set_frame_link_status(&status, &media, &current, false, None);
+            set_frame_link_status(&status, &media, &current, "", false, None);
             sleep_interruptible(&stop, Duration::from_secs(1));
             continue;
         }
         let result = resolved_endpoint(&current).and_then(|endpoint| {
-            let mut websocket = FrameWebSocket::connect(&endpoint, &current.camera_hub_device_id)?;
+            let resolved_url = endpoint.url();
+            let mut websocket = FrameWebSocket::connect(
+                &endpoint,
+                &current.camera_hub_device_id,
+                &current.camera_hub_link_token,
+            )?;
             let (reply_sender, replies) = mpsc::channel::<String>();
             engine.set_remote_video_active(true);
+            media.set_connected(true);
             let mut sequence = 1u32;
-            let mut last_hello = Instant::now() - Duration::from_secs(30);
-            set_frame_link_status(&status, &media, &current, true, None);
+            let mut waiting_for_keyframe = true;
+            let mut last_hello: Option<Instant> = None;
+            let mut last_status_update = Instant::now();
+            set_frame_link_status(&status, &media, &current, &resolved_url, true, None);
             loop {
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
@@ -283,10 +311,11 @@ fn frame_link_loop(
                     || latest.camera_hub_follow_board_prefix
                         != current.camera_hub_follow_board_prefix
                     || latest.camera_hub_device_id != current.camera_hub_device_id
+                    || latest.camera_hub_link_token != current.camera_hub_link_token
                 {
                     return Ok(());
                 }
-                if last_hello.elapsed() >= Duration::from_secs(10) {
+                if last_hello.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
                     let mut hello = json!({
                         "type": "hello",
                         "firmware": env!("CARGO_PKG_VERSION"),
@@ -298,12 +327,20 @@ fn frame_link_loop(
                         hello.as_object_mut().unwrap().remove("certificate");
                     }
                     websocket.send_text(&hello.to_string())?;
-                    last_hello = Instant::now();
+                    last_hello = Some(Instant::now());
                 }
                 while let Ok(reply) = replies.try_recv() {
                     websocket.send_text(&reply)?;
                 }
                 if let Some(packet) = media.pop_frame(Duration::from_millis(5)) {
+                    if packet.kind == FRAME_H264 {
+                        if waiting_for_keyframe {
+                            if packet.flags == 0 {
+                                continue;
+                            }
+                            waiting_for_keyframe = false;
+                        }
+                    }
                     websocket.send_binary(&encode_link_packet(sequence, &packet))?;
                     sequence = sequence.wrapping_add(1);
                     let mut value = status.lock().unwrap_or_else(|error| error.into_inner());
@@ -339,14 +376,22 @@ fn frame_link_loop(
                         _ => {}
                     }
                 }
-                set_frame_link_status(&status, &media, &latest, true, None);
+                if last_status_update.elapsed() >= Duration::from_secs(2) {
+                    set_frame_link_status(&status, &media, &latest, &resolved_url, true, None);
+                    last_status_update = Instant::now();
+                }
             }
         });
+        media.set_connected(false);
         engine.set_remote_video_active(false);
+        let resolved_url = resolved_endpoint(&current)
+            .map(|endpoint| endpoint.url())
+            .unwrap_or_default();
         set_frame_link_status(
             &status,
             &media,
             &current,
+            &resolved_url,
             false,
             result.err().map(|error| format!("frame link: {error:#}")),
         );
@@ -358,15 +403,14 @@ fn set_frame_link_status(
     status: &Mutex<RemoteHubStatus>,
     media: &HubMediaInput,
     config: &AppConfig,
+    resolved_url: &str,
     connected: bool,
     error: Option<String>,
 ) {
     let mut value = status.lock().unwrap_or_else(|error| error.into_inner());
     value.enabled = remote_media_requested(config);
     value.configured_url.clone_from(&config.camera_hub_url);
-    value.resolved_url = resolved_endpoint(config)
-        .map(|endpoint| endpoint.url())
-        .unwrap_or_default();
+    value.resolved_url = resolved_url.to_owned();
     value.connected = connected;
     if connected {
         value.last_error.clear();
@@ -455,13 +499,64 @@ fn decode_link_packet(data: &[u8]) -> Result<(u8, u16, u32, i64, &[u8])> {
 
 struct FrameWebSocket {
     stream: TcpStream,
-    reader: TcpStream,
     received: Vec<u8>,
     mask_sequence: u32,
 }
 
+fn split_handshake_response(response: &[u8]) -> Result<(&str, &[u8])> {
+    let header_end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .context("missing HTTP header terminator")?;
+    let header = std::str::from_utf8(&response[..header_end])?;
+    Ok((header, &response[header_end + 4..]))
+}
+
+fn write_all_timeout(stream: &mut TcpStream, data: &[u8], timeout: Duration) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let deadline = Instant::now() + timeout;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        match stream.write(&data[offset..]) {
+            Ok(0) => bail!("frame link closed during write"),
+            Ok(written) => offset += written,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!("frame link write timeout");
+                }
+                let mut pollfd = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let rc = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+                if rc == 0 {
+                    bail!("frame link write timeout");
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 impl FrameWebSocket {
-    fn connect(endpoint: &Endpoint, device_id: &str) -> Result<Self> {
+    fn connect(endpoint: &Endpoint, device_id: &str, link_token: &str) -> Result<Self> {
         let mut stream = endpoint.connect()?;
         stream.set_read_timeout(Some(HTTP_TIMEOUT))?;
         stream.set_write_timeout(Some(HTTP_TIMEOUT))?;
@@ -479,10 +574,15 @@ impl FrameWebSocket {
             endpoint.base_path.trim_end_matches('/'),
             device_id
         );
+        let auth_header = if link_token.is_empty() {
+            String::new()
+        } else {
+            format!("Authorization: Bearer {link_token}\r\n")
+        };
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
              Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Key: {key}\r\n\r\n"
+             Sec-WebSocket-Key: {key}\r\n{auth_header}\r\n"
         );
         stream.write_all(request.as_bytes())?;
         let mut response = Vec::new();
@@ -497,7 +597,7 @@ impl FrameWebSocket {
             }
             response.extend_from_slice(&buffer[..size]);
         }
-        let header = std::str::from_utf8(&response)?;
+        let (header, trailing) = split_handshake_response(&response)?;
         if !header.starts_with("HTTP/1.1 101 ") {
             bail!("frame link upgrade failed");
         }
@@ -509,13 +609,12 @@ impl FrameWebSocket {
         }) {
             bail!("frame link accept key mismatch");
         }
-        let reader = stream.try_clone()?;
-        reader.set_nonblocking(true)?;
-        stream.set_read_timeout(None)?;
+        stream.set_nonblocking(true)?;
+        let mut received = Vec::with_capacity(64 * 1024);
+        received.extend_from_slice(trailing);
         Ok(Self {
             stream,
-            reader,
-            received: Vec::with_capacity(64 * 1024),
+            received,
             mask_sequence: 1,
         })
     }
@@ -548,14 +647,14 @@ impl FrameWebSocket {
                 .enumerate()
                 .map(|(index, byte)| byte ^ mask[index % 4]),
         );
-        self.stream.write_all(&frame)?;
+        write_all_timeout(&mut self.stream, &frame, HTTP_TIMEOUT)?;
         Ok(())
     }
 
     fn read_message(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
         let mut buffer = [0u8; 8192];
         loop {
-            match self.reader.read(&mut buffer) {
+            match self.stream.read(&mut buffer) {
                 Ok(0) => bail!("frame link closed"),
                 Ok(size) => self.received.extend_from_slice(&buffer[..size]),
                 Err(error)
@@ -805,6 +904,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("camera-hub-zero-copy-{}.json", std::process::id()));
         let config = Arc::new(RuntimeConfig::load(path.clone()).unwrap());
         let media = HubMediaInput::new(config);
+        media.set_connected(true);
         let shared = Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88]);
         let ptr = shared.as_ptr();
         media.push_h264_bytes(shared, 42, true);
@@ -826,5 +926,15 @@ mod tests {
             value["source_send_epoch_us"].as_i64().unwrap()
                 >= value["source_receive_epoch_us"].as_i64().unwrap()
         );
+    }
+
+    #[test]
+    fn splits_coalesced_handshake_and_binary_ws_frame() {
+        let mut raw = b"HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: abc\r\n\r\n".to_vec();
+        let trailing = [0x81u8, 0x02, 0xff, 0xfe];
+        raw.extend_from_slice(&trailing);
+        let (header, rest) = split_handshake_response(&raw).unwrap();
+        assert!(header.starts_with("HTTP/1.1 101 "));
+        assert_eq!(rest, &trailing);
     }
 }

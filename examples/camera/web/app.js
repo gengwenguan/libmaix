@@ -752,6 +752,8 @@
 
     function startLive() {
         if (rtcWanted) return;
+        const transportEl = document.getElementById('liveTransport');
+        if (transportEl) transportEl.textContent = 'fMP4 / WebSocket';
         if (v.srcObject) {
             try { v.srcObject.getTracks().forEach(track => track.stop()); } catch(e) {}
             v.srcObject = null;
@@ -861,6 +863,8 @@
     }
 
     function stopLive() {
+        const transportEl = document.getElementById('liveTransport');
+        if (transportEl && !rtcWanted) transportEl.textContent = '未连接';
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
@@ -956,6 +960,8 @@
 
     async function startWebRtc() {
         if (rtcWanted || typeof RTCPeerConnection !== 'function') return;
+        const transportEl = document.getElementById('liveTransport');
+        if (transportEl) transportEl.textContent = 'WebRTC 直连';
         rtcWanted = true;
         const seq = ++rtcStartSeq;
         if (liveWanted || ws || ms) {
@@ -1694,10 +1700,12 @@
             });
 
             // 2) 起 WebSocket（与直播分离，独立的 /ws/talk endpoint）
-            //    HTTP 模式按钮不显示走不到这；这里强制 wss
+            //    https 页面走 wss:8444；localhost http 调试走 ws:
             let talkHost = location.hostname;
             if (talkHost.indexOf(':') !== -1 && talkHost[0] !== '[') talkHost = `[${talkHost}]`;
-            const wsUrl = `wss://${talkHost}:8444/ws/talk`;
+            const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+            const wsPort = location.protocol === 'https:' ? ':8444' : (location.port ? ':' + location.port : '');
+            const wsUrl = `${wsProto}://${talkHost}${wsPort}/ws/talk`;
             talkWs = new WebSocket(wsUrl);
             talkWs.binaryType = 'arraybuffer';
             await new Promise((resolve, reject) => {
@@ -1765,6 +1773,7 @@
             setTalkUi(true, '🎤 讲话已开始');
         } catch (e) {
             log('startTalk 失败: ' + (e && e.message || e));
+            if (typeof toast === 'function') toast('对讲启动失败：' + (e && e.message || e), 'error');
             stopTalk();
         }
     }
@@ -2435,9 +2444,7 @@
                 const fi  = wantSeek > 0 ? pickFragForSeek(idx, wantSeek) : 0;
                 console.log(`[idx] hit: frag #${fi}/${idx.frags.length} ` +
                             `(want=${wantSeek}s, totalDur≈${(idx.frags[idx.frags.length-1][0]/ts0).toFixed(0)}s)`);
-                pbInfo.textContent = wantSeek > 0
-                    ? `⚡ 精准跳转（idx #${fi+1}/${idx.frags.length}）`
-                    : `⚡ 即播（idx #1/${idx.frags.length}）`;
+                // Keep #pbInfo human-readable instead of overwriting with raw idx diagnostics.
                 // 把 idx 暴露给 seeking / timeupdate 监听器，让它能"按需补片"
                 pbCurIdxJson    = idx;
                 pbCurUrlForSeek = url;
@@ -3145,8 +3152,8 @@
     }
 
     function fmtTime(yyyymmdd_hhmmss_NNN) {
-        // 文件名形如 20260523_141502_001.jpg
-        const m = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_(\d{3})\.jpg$/.exec(yyyymmdd_hhmmss_NNN || '');
+        // 支持本地 20260523_141502_001.jpg 与 Hub AI 同步 camera_hub_20260523_141502_001.jpg
+        const m = /^(?:camera_hub_)?(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_(\d{3})\.jpg$/.exec(yyyymmdd_hhmmss_NNN || '');
         if (!m) return yyyymmdd_hhmmss_NNN || '';
         return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}`;
     }
@@ -3163,8 +3170,11 @@
         const html = albumItems.map(it => {
             const sel = selected.has(it.name) ? 'sel' : '';
             const url = '/photo/' + encodeURIComponent(it.name);
+            const isHub = it.name.startsWith('camera_hub_');
+            const badge = isHub ? '<span class="badge-hub">Hub AI</span>' : '';
             return `<div class="ph ${sel}" data-name="${escapeHtml(it.name)}">
                 <img loading="lazy" src="${escapeHtml(url)}" alt="${escapeHtml(it.name)}">
+                ${badge}
                 <div class="chk"></div>
                 <div class="meta">${escapeHtml(fmtTime(it.name))} · ${fmtSize(it.size)}</div>
             </div>`;
@@ -3195,13 +3205,52 @@
             return;
         }
         // 否则打开 lightbox
+        openLightboxByName(name);
+    });
+    let lbCurrentName = '';
+    const lbPrev = document.getElementById('lbPrev');
+    const lbNext = document.getElementById('lbNext');
+    const lbCaption = document.getElementById('lbCaption');
+    function openLightboxByName(name) {
+        if (!name) return;
+        const idx = albumItems.findIndex(it => it.name === name);
+        lbCurrentName = name;
         const url = '/photo/' + encodeURIComponent(name);
         lbImg.src = url;
-        // 同步下载按钮指向当前查看的图片，浏览器看到 a[download] 会触发"另存为"
         lbDownload.href = url;
         lbDownload.setAttribute('download', name);
+        if (lbCaption) lbCaption.textContent = `${fmtTime(name)}${idx >= 0 ? ` · ${idx + 1}/${albumItems.length}` : ''}`;
+        if (lbPrev) lbPrev.disabled = idx <= 0;
+        if (lbNext) lbNext.disabled = idx < 0 || idx >= albumItems.length - 1;
         lightbox.classList.add('open');
         lightbox.setAttribute('aria-hidden', 'false');
+    }
+    function stepLightbox(delta) {
+        if (!lbCurrentName) return;
+        const idx = albumItems.findIndex(it => it.name === lbCurrentName);
+        if (idx >= 0 && idx + delta >= 0 && idx + delta < albumItems.length) {
+            openLightboxByName(albumItems[idx + delta].name);
+        }
+    }
+    lbPrev && (lbPrev.onclick = (e) => { e.stopPropagation(); stepLightbox(-1); });
+    lbNext && (lbNext.onclick = (e) => { e.stopPropagation(); stepLightbox(1); });
+    document.addEventListener('keydown', (e) => {
+        if (!lightbox || !lightbox.classList.contains('open')) return;
+        if (e.key === 'ArrowLeft') stepLightbox(-1);
+        else if (e.key === 'ArrowRight') stepLightbox(1);
+    });
+    ['netIpv4', 'netIpv6'].forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.title = '点击复制地址';
+        el.addEventListener('click', async () => {
+            const val = (el.textContent || '').trim();
+            if (!val || val === '查询中' || val === '--' || val === '无') return;
+            try {
+                await navigator.clipboard.writeText(val);
+                if (typeof showToast === 'function') showToast('已复制：' + val, 'ok');
+            } catch (_) {}
+        });
     });
 
     async function onDeleteSelected() {

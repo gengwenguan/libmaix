@@ -4,9 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>设备监控台</title>
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20260718">
-    <link rel="alternate icon" href="/favicon.ico?v=20260718" sizes="16x16 32x32 48x48">
-    <link rel="stylesheet" href="style.css?v=20260823">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261231">
+    <link rel="alternate icon" href="/favicon.ico?v=20261231" sizes="16x16 32x32 48x48">
+    <link rel="stylesheet" href="style.css?v=20261231">
 </head>
 <body>
 <div class="wrap">
@@ -107,7 +107,7 @@
                             </div>
                             <div class="status-row">
                                 <dt>传输</dt>
-                                <dd>fMP4 / WebSocket</dd>
+                                <dd id="liveTransport">未连接</dd>
                             </div>
                             <div class="status-row">
                                 <dt>视频</dt>
@@ -171,7 +171,7 @@
             </details>
             <div class="hint-box">
                 开启本地录像后按设置时长分片并按天分目录（<code>record/YYYYMMDD/...</code>），
-                到期自动清理（保留 7 天 + 容量上限双兜底），无需手动 start/stop。
+                到期按保留天数与容量上限自动清理，无需手动 start/stop。
             </div>
         </section>
 
@@ -206,7 +206,7 @@
             <div class="pb-stage">
                 <video id="pbVideo" controls playsinline webkit-playsinline
                        disableRemotePlayback x-webkit-airplay="deny" preload="metadata"></video>
-                <div id="pbClock"></div>
+                <div id="pbClock" hidden></div>
             </div>
             <div id="pbInfo" class="muted">请选择日期与分片开始回放</div>
             <div class="timeline-wrap">
@@ -215,7 +215,7 @@
             </div>
             <div id="segList"><div class="placeholder">暂无录像</div></div>
             <div class="hint-box">
-                时间轴：横轴为 0:00 ～ 24:00，蓝色色块表示已录像时段，红线为当前播放位置；点击任意位置即可定位。
+                时间轴：横轴为 0:00 ～ 24:00，青色色块表示已录像时段，红线为当前播放位置；点击任意位置即可定位。
                 分片切换会重新加载播放器（约 0.5 秒黑屏），当前片快结束会预拉下一片。
             </div>
         </section>
@@ -425,8 +425,8 @@
                     <label>结束(时)
                         <input type="number" id="cfg_light_end_hour" step="1" min="0" max="23">
                     </label>
-                    <span class="hint-inline">0~23；支持跨零点（如 18→6 表示傍晚到清晨）；起=止表示全天</span>
                 </div>
+                <div class="hint">0~23；支持跨零点（如 18→6 表示傍晚到清晨）；起=止表示全天</div>
                 <div class="cfg-row">
                     <label>声控响度阈值
                         <input type="number" id="cfg_light_sound_thresh" step="1" min="0" max="100">
@@ -464,7 +464,7 @@
                 <div class="cfg-row">
                     <label>camera-hub URL
                         <input type="text" id="cfg_camera_hub_url"
-                            placeholder="http://mi6.gwghome.site">
+                            placeholder="http://hub.local:8080">
                     </label>
                     <span class="hint-inline">推荐使用 DDNS 域名；标准 HTTP 80 无需端口</span>
                 </div>
@@ -529,7 +529,7 @@
                 </div>
                 <div class="cfg-row">
                     <label>发布主题
-                        <input type="text" id="cfg_mqtt_topic" placeholder="geng-cam-ipv6">
+                        <input type="text" id="cfg_mqtt_topic" placeholder="cam-ipv6">
                     </label>
                     <span class="hint-inline">payload 为纯 IPv6 字符串</span>
                 </div>
@@ -578,7 +578,10 @@
 </div>
 <div id="lightbox" aria-hidden="true">
     <button id="lbClose" class="btn-quiet lightbox-close" aria-label="关闭大图">关闭</button>
+    <button id="lbPrev" class="btn-quiet lightbox-nav lightbox-prev" type="button" aria-label="上一张">‹</button>
     <img id="lbImg" src="" alt="">
+    <button id="lbNext" class="btn-quiet lightbox-nav lightbox-next" type="button" aria-label="下一张">›</button>
+    <div id="lbCaption" class="lightbox-caption"></div>
     <a id="lbDownload" class="button btn-primary" href="#" download>下载原图</a>
 </div>
 <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
@@ -593,6 +596,6 @@
     </div>
 </div>
 
-<script src="app.js?v=20260823"></script>
+<script src="app.js?v=20261231"></script>
 </body>
 </html>
