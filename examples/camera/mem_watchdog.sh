@@ -19,12 +19,27 @@
 DIST_DIR="$(cd "$(dirname "$0")"; pwd)"
 START_APP="$DIST_DIR/start_app.sh"
 LOG="$DIST_DIR/watchdog.log"
+CAMERA_LOG="$DIST_DIR/camera.log"
+RUN_LOG="$DIST_DIR/run.log"
+LOCK_FILE="/tmp/mem_watchdog.lock"
+
+# Strictly enforce a single watchdog instance so duplicate processes cannot
+# concurrently kill and restart camera against exclusive hardware fds.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        exit 0
+    fi
+fi
 
 # ---------- 可调参数 ----------
 THRESHOLD_KB=40960        # VmData 阈值：40MB（健康基线~18MB，危险区~140MB）
 CHECK_INTERVAL=60         # 检查周期（秒）
 DRAIN_WAIT=2              # 杀进程后额外等待，让内核异步回收 cedar/video/disp/snd 的 fd
 LOG_MAX_LINES=20000       # 日志硬封顶：超过就裁掉前半，防止无界增长撑爆磁盘
+CAMERA_LOG_MAX_BYTES=4194304  # 4 MiB
+RUN_LOG_MAX_BYTES=2097152     # 2 MiB
+LOG_KEEP_LINES=2000
 OK_LOG_EVERY=5            # 常规 ok 行每 N 次检查才记一条（5*60s=5min），异常/重启总是记
 
 # 北京时间：板上系统时区是 UTC 且无 /etc/localtime，date 默认出 UTC。
@@ -44,6 +59,27 @@ rotate_log() {
         keep=$((LOG_MAX_LINES / 2))
         tail -n "$keep" "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
     fi
+}
+
+rotate_by_size() {
+    file="$1"
+    max_bytes="$2"
+    [ -f "$file" ] || return 0
+    size=$(wc -c < "$file" 2>/dev/null)
+    [ -z "$size" ] && return 0
+    if [ "$size" -gt "$max_bytes" ]; then
+        tmp="${file}.rotate.$$"
+        if tail -n "$LOG_KEEP_LINES" "$file" > "$tmp" 2>/dev/null; then
+            # Copy back in place so an open O_APPEND fd keeps writing cleanly.
+            cat "$tmp" > "$file" 2>/dev/null || true
+        fi
+        rm -f "$tmp"
+    fi
+}
+
+rotate_camera_logs() {
+    rotate_by_size "$CAMERA_LOG" "$CAMERA_LOG_MAX_BYTES"
+    rotate_by_size "$RUN_LOG" "$RUN_LOG_MAX_BYTES"
 }
 
 log() {
@@ -70,9 +106,10 @@ restart_camera() {
     done
     # 额外等待，让内核异步回收独占设备 fd
     sleep "$DRAIN_WAIT"
-    # 重新拉起（后台、脱离当前会话）
+    rotate_camera_logs
+    # 重新拉起（后台、脱离当前会话，关闭锁 fd 9，热重启跳过冷启动延时）
     cd "$DIST_DIR" || exit 1
-    ( trap "" HUP; ./start_app.sh </dev/null >camera.log 2>&1 ) &
+    ( trap "" HUP; CAMERA_SKIP_STARTUP_DELAY=1 ./start_app.sh </dev/null >>camera.log 2>&1 9>&- ) &
     sleep 2
     NEWP=$(pidof camera)
     if [ -n "$NEWP" ]; then
@@ -94,7 +131,8 @@ while true; do
         log "camera not running (miss=$MISS)"
         if [ "$MISS" -ge 3 ]; then
             log "camera missing >=3 checks, trying to start ..."
-            cd "$DIST_DIR" && ( trap "" HUP; ./start_app.sh </dev/null >camera.log 2>&1 ) &
+            rotate_camera_logs
+            cd "$DIST_DIR" && ( trap "" HUP; CAMERA_SKIP_STARTUP_DELAY=1 ./start_app.sh </dev/null >>camera.log 2>&1 9>&- ) &
             MISS=0
         fi
         sleep "$CHECK_INTERVAL"
@@ -109,6 +147,7 @@ while true; do
         # 避免每分钟一行导致日志无界增长。异常/重启始终记录。
         OKN=$((OKN+1))
         if [ "$OKN" -ge "$OK_LOG_EVERY" ]; then
+            rotate_camera_logs
             log "ok VmData=${VM}kB"
             OKN=0
         fi

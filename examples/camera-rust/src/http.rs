@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::TcpListener;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,7 +26,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct HttpServers {
     shutdown: Arc<AtomicBool>,
-    accept_threads: Vec<JoinHandle<()>>,
+    accept_thread: Option<JoinHandle<()>>,
     clients: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -35,37 +36,37 @@ impl HttpServers {
         let clients = Arc::new(Mutex::new(Vec::new()));
         let active = Arc::new(AtomicUsize::new(0));
         let sysinfo = Arc::new(SysInfo::default());
-        let mut accept_threads = Vec::new();
+        let mut listeners = Vec::with_capacity(2);
 
         for (port, listener_tls) in [(80, false), (443, true)] {
             let listener =
                 bind_dual_stack(port).with_context(|| format!("bind HTTP port {port}"))?;
+            listeners.push((listener, listener_tls));
+        }
+
+        let accept_thread = {
             let state = state.clone();
             let shutdown_flag = shutdown.clone();
             let client_threads = clients.clone();
             let active_clients = active.clone();
-            let sysinfo = sysinfo.clone();
-            accept_threads.push(
-                thread::Builder::new()
-                    .name(format!("http-accept-{port}"))
-                    .stack_size(192 * 1024)
-                    .spawn(move || {
-                        accept_loop(
-                            listener,
-                            listener_tls,
-                            state,
-                            sysinfo,
-                            shutdown_flag,
-                            client_threads,
-                            active_clients,
-                        )
-                    })?,
-            );
-        }
+            thread::Builder::new()
+                .name("http-accept".to_owned())
+                .stack_size(192 * 1024)
+                .spawn(move || {
+                    accept_loop(
+                        listeners,
+                        state,
+                        sysinfo,
+                        shutdown_flag,
+                        client_threads,
+                        active_clients,
+                    )
+                })?
+        };
 
         Ok(Self {
             shutdown,
-            accept_threads,
+            accept_thread: Some(accept_thread),
             clients,
         })
     }
@@ -74,7 +75,7 @@ impl HttpServers {
 impl Drop for HttpServers {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        for thread in self.accept_threads.drain(..) {
+        if let Some(thread) = self.accept_thread.take() {
             let _ = thread.join();
         }
         let clients = std::mem::take(
@@ -96,10 +97,38 @@ fn bind_dual_stack(port: u16) -> Result<TcpListener> {
     Ok(listener)
 }
 
+fn poll_ready_listeners(listeners: &[(TcpListener, bool)], timeout_ms: i32) -> std::io::Result<Vec<usize>> {
+    let mut fds: Vec<libc::pollfd> = listeners
+        .iter()
+        .map(|(listener, _)| libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if result < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(Vec::new());
+        }
+        return Err(error);
+    }
+    if result == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(fds
+        .iter()
+        .enumerate()
+        .filter_map(|(index, fd)| {
+            (fd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0).then_some(index)
+        })
+        .collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn accept_loop(
-    listener: TcpListener,
-    tls: bool,
+    listeners: Vec<(TcpListener, bool)>,
     state: Arc<AppState>,
     sysinfo: Arc<SysInfo>,
     shutdown: Arc<AtomicBool>,
@@ -107,46 +136,65 @@ fn accept_loop(
     active: Arc<AtomicUsize>,
 ) {
     while !shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if active.fetch_add(1, Ordering::AcqRel) >= 6 {
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    continue;
-                }
-                let state = state.clone();
-                let sysinfo = sysinfo.clone();
-                let active_for_thread = active.clone();
-                match thread::Builder::new()
-                    .name("http-client".to_owned())
-                    .stack_size(256 * 1024)
-                    .spawn(move || {
-                        let result = Connection::server(stream, &state.tls, tls).and_then(|connection| {
-                            handle_client(connection, &state, &sysinfo, state.tls.current().is_some())
-                        });
-                        if let Err(error) = result {
-                            eprintln!("HTTP client failed: {error:#}");
+        let ready = match poll_ready_listeners(&listeners, 250) {
+            Ok(ready) => ready,
+            Err(error) => {
+                eprintln!("HTTP poll failed: {error}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        for index in ready {
+            let (listener, tls) = &listeners[index];
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if active.fetch_add(1, Ordering::AcqRel) >= 6 {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            continue;
                         }
-                        active_for_thread.fetch_sub(1, Ordering::AcqRel);
-                    }) {
-                    Ok(handle) => clients
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .push(handle),
+                        let state = state.clone();
+                        let sysinfo = sysinfo.clone();
+                        let active_for_thread = active.clone();
+                        let tls = *tls;
+                        match thread::Builder::new()
+                            .name("http-client".to_owned())
+                            .stack_size(256 * 1024)
+                            .spawn(move || {
+                                let result = Connection::server(stream, &state.tls, tls).and_then(
+                                    |connection| {
+                                        handle_client(
+                                            connection,
+                                            &state,
+                                            &sysinfo,
+                                            state.tls.current().is_some(),
+                                        )
+                                    },
+                                );
+                                if let Err(error) = result {
+                                    eprintln!("HTTP client failed: {error:#}");
+                                }
+                                active_for_thread.fetch_sub(1, Ordering::AcqRel);
+                            }) {
+                            Ok(handle) => clients
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .push(handle),
+                            Err(error) => {
+                                active.fetch_sub(1, Ordering::AcqRel);
+                                eprintln!("spawn HTTP client failed: {error}");
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(error) => {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        eprintln!("spawn HTTP client failed: {error}");
+                        eprintln!("HTTP accept failed: {error}");
+                        break;
                     }
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                reap_clients(&clients);
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => {
-                eprintln!("HTTP accept failed: {error}");
-                thread::sleep(Duration::from_millis(100));
-            }
         }
+        reap_clients(&clients);
     }
 }
 
@@ -1074,5 +1122,22 @@ mod tests {
             body: Vec::new(),
         };
         assert!(same_origin(&request));
+    }
+
+    #[test]
+    fn poll_ready_listeners_wakes_on_incoming_connection() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener_a.set_nonblocking(true).unwrap();
+        listener_b.set_nonblocking(true).unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let listeners = vec![(listener_a, false), (listener_b, true)];
+
+        assert!(poll_ready_listeners(&listeners, 20).unwrap().is_empty());
+
+        let _client = std::net::TcpStream::connect(addr_b).unwrap();
+        let ready = poll_ready_listeners(&listeners, 500).unwrap();
+        assert_eq!(ready, vec![1]);
+        let (_stream, _) = listeners[1].0.accept().unwrap();
     }
 }

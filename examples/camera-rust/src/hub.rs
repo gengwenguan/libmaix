@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::Duration;
@@ -9,7 +10,7 @@ const MAX_QUEUED_BYTES: usize = 1024 * 1024;
 struct QueueState {
     closed: bool,
     bytes: usize,
-    items: VecDeque<Arc<[u8]>>,
+    items: VecDeque<Bytes>,
 }
 
 struct ClientQueue {
@@ -25,7 +26,7 @@ impl ClientQueue {
         }
     }
 
-    fn push(&self, item: Arc<[u8]>) {
+    fn push(&self, item: Bytes) {
         if item.is_empty() || item.len() > MAX_QUEUED_BYTES {
             return;
         }
@@ -46,7 +47,7 @@ impl ClientQueue {
         self.ready.notify_one();
     }
 
-    fn pop_timeout(&self, timeout: Duration) -> Option<Arc<[u8]>> {
+    fn pop_timeout(&self, timeout: Duration) -> Option<Bytes> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let (mut state, _) = self
             .ready
@@ -80,7 +81,7 @@ impl BroadcastHub {
         self.subscribe_with_initial(None)
     }
 
-    fn subscribe_with_initial(&self, initial: Option<Arc<[u8]>>) -> Subscription {
+    fn subscribe_with_initial(&self, initial: Option<Bytes>) -> Subscription {
         let queue = Arc::new(ClientQueue::new());
         if let Some(initial) = initial {
             queue.push(initial);
@@ -94,11 +95,37 @@ impl BroadcastHub {
         Subscription { queue }
     }
 
+    pub fn has_subscribers(&self) -> bool {
+        self.subscriber_count() > 0
+    }
+
     pub fn broadcast(&self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        let item = Arc::<[u8]>::from(data);
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        clients.retain(|client| client.strong_count() > 0);
+        if clients.is_empty() {
+            return;
+        }
+        let item = Bytes::copy_from_slice(data);
+        clients.retain(|client| {
+            if let Some(client) = client.upgrade() {
+                client.push(item.clone());
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub fn broadcast_bytes(&self, item: Bytes) {
+        if item.is_empty() {
+            return;
+        }
         let mut clients = self
             .clients
             .lock()
@@ -125,15 +152,15 @@ impl BroadcastHub {
 
 #[derive(Default)]
 pub struct LiveHub {
-    init: RwLock<Option<Arc<[u8]>>>,
+    init: RwLock<Option<Bytes>>,
     broadcast: BroadcastHub,
 }
 
 impl LiveHub {
     pub fn set_init_segment(&self, data: &[u8]) {
-        let item = Arc::<[u8]>::from(data);
+        let item = Bytes::copy_from_slice(data);
         *self.init.write().unwrap_or_else(|error| error.into_inner()) = Some(item.clone());
-        self.broadcast.broadcast(&item);
+        self.broadcast.broadcast_bytes(item);
     }
 
     pub fn broadcast_fragment(&self, data: &[u8]) {
@@ -159,7 +186,7 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    pub fn recv_timeout(&self, timeout: Duration) -> Option<Arc<[u8]>> {
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<Bytes> {
         self.queue.pop_timeout(timeout)
     }
 }
@@ -203,5 +230,21 @@ mod tests {
             values.push(value[0]);
         }
         assert_eq!(values, (24..32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn broadcast_bytes_shares_allocation_across_subscribers() {
+        let hub = BroadcastHub::default();
+        assert!(!hub.has_subscribers());
+        let sub_a = hub.subscribe();
+        let sub_b = hub.subscribe();
+        assert!(hub.has_subscribers());
+        let payload = Bytes::from_static(b"shared-media-frame");
+        let ptr = payload.as_ptr();
+        hub.broadcast_bytes(payload);
+        let got_a = sub_a.recv_timeout(Duration::ZERO).unwrap();
+        let got_b = sub_b.recv_timeout(Duration::ZERO).unwrap();
+        assert_eq!(got_a.as_ptr(), ptr);
+        assert_eq!(got_b.as_ptr(), ptr);
     }
 }

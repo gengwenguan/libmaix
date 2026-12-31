@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use sha1::{Digest, Sha1};
 use std::net::TcpListener;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -17,7 +18,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct WebSocketServers {
     shutdown: Arc<AtomicBool>,
-    accept_threads: Vec<JoinHandle<()>>,
+    accept_thread: Option<JoinHandle<()>>,
     clients: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -26,7 +27,7 @@ impl WebSocketServers {
         let shutdown = Arc::new(AtomicBool::new(false));
         let clients = Arc::new(Mutex::new(Vec::new()));
         let active = Arc::new(AtomicUsize::new(0));
-        let mut accept_threads = Vec::new();
+        let mut listeners = Vec::with_capacity(4);
 
         for (port, listener_tls) in [
             (8081, false),
@@ -36,29 +37,31 @@ impl WebSocketServers {
         ] {
             let listener =
                 bind_dual_stack(port).with_context(|| format!("bind WebSocket port {port}"))?;
+            listeners.push((listener, listener_tls));
+        }
+
+        let accept_thread = {
             let state = state.clone();
             let shutdown_flag = shutdown.clone();
             let client_threads = clients.clone();
             let active_clients = active.clone();
-            let handle = thread::Builder::new()
-                .name(format!("ws-accept-{port}"))
+            thread::Builder::new()
+                .name("ws-accept".to_owned())
                 .stack_size(192 * 1024)
                 .spawn(move || {
                     accept_loop(
-                        listener,
-                        listener_tls,
+                        listeners,
                         state,
                         shutdown_flag,
                         client_threads,
                         active_clients,
                     )
-                })?;
-            accept_threads.push(handle);
-        }
+                })?
+        };
 
         Ok(Self {
             shutdown,
-            accept_threads,
+            accept_thread: Some(accept_thread),
             clients,
         })
     }
@@ -67,7 +70,7 @@ impl WebSocketServers {
 impl Drop for WebSocketServers {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        for thread in self.accept_threads.drain(..) {
+        if let Some(thread) = self.accept_thread.take() {
             let _ = thread.join();
         }
         let clients = std::mem::take(
@@ -89,54 +92,95 @@ fn bind_dual_stack(port: u16) -> Result<TcpListener> {
     Ok(listener)
 }
 
+fn poll_ready_listeners(listeners: &[(TcpListener, bool)], timeout_ms: i32) -> std::io::Result<Vec<usize>> {
+    let mut fds: Vec<libc::pollfd> = listeners
+        .iter()
+        .map(|(listener, _)| libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    if result < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(Vec::new());
+        }
+        return Err(error);
+    }
+    if result == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(fds
+        .iter()
+        .enumerate()
+        .filter_map(|(index, fd)| {
+            (fd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0).then_some(index)
+        })
+        .collect())
+}
+
 fn accept_loop(
-    listener: TcpListener,
-    tls: bool,
+    listeners: Vec<(TcpListener, bool)>,
     state: Arc<AppState>,
     shutdown: Arc<AtomicBool>,
     clients: Arc<Mutex<Vec<JoinHandle<()>>>>,
     active: Arc<AtomicUsize>,
 ) {
     while !shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if active.fetch_add(1, Ordering::AcqRel) >= 8 {
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    continue;
-                }
-                let state = state.clone();
-                let shutdown = shutdown.clone();
-                let active_for_thread = active.clone();
-                match thread::Builder::new()
-                    .name("ws-client".to_owned())
-                    .stack_size(256 * 1024)
-                    .spawn(move || {
-                        let result = Connection::server(stream, &state.tls, tls)
-                            .and_then(|connection| handle_client(connection, state, shutdown));
-                        if let Err(error) = result {
-                            eprintln!("WebSocket client failed: {error:#}");
+        let ready = match poll_ready_listeners(&listeners, 250) {
+            Ok(ready) => ready,
+            Err(error) => {
+                eprintln!("WebSocket poll failed: {error}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        for index in ready {
+            let (listener, tls) = &listeners[index];
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if active.fetch_add(1, Ordering::AcqRel) >= 8 {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            continue;
                         }
-                        active_for_thread.fetch_sub(1, Ordering::AcqRel);
-                    }) {
-                    Ok(handle) => clients
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .push(handle),
+                        let state = state.clone();
+                        let shutdown = shutdown.clone();
+                        let active_for_thread = active.clone();
+                        let tls = *tls;
+                        match thread::Builder::new()
+                            .name("ws-client".to_owned())
+                            .stack_size(256 * 1024)
+                            .spawn(move || {
+                                let result = Connection::server(stream, &state.tls, tls).and_then(
+                                    |connection| handle_client(connection, state, shutdown),
+                                );
+                                if let Err(error) = result {
+                                    eprintln!("WebSocket client failed: {error:#}");
+                                }
+                                active_for_thread.fetch_sub(1, Ordering::AcqRel);
+                            }) {
+                            Ok(handle) => clients
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .push(handle),
+                            Err(error) => {
+                                active.fetch_sub(1, Ordering::AcqRel);
+                                eprintln!("spawn WebSocket client failed: {error}");
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(error) => {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        eprintln!("spawn WebSocket client failed: {error}");
+                        eprintln!("WebSocket accept failed: {error}");
+                        break;
                     }
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                reap_clients(&clients);
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => {
-                eprintln!("WebSocket accept failed: {error}");
-                thread::sleep(Duration::from_millis(100));
-            }
         }
+        reap_clients(&clients);
     }
 }
 

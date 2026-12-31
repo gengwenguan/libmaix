@@ -15,6 +15,7 @@ use crate::snapshot::SnapshotService;
 use crate::talk::TalkService;
 use crate::webrtc::{WebRtcMedia, WebRtcService};
 use anyhow::Result;
+use bytes::Bytes;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -44,8 +45,18 @@ impl MediaCallbacks for CallbackState {
     }
 
     fn on_audio_adts(&self, data: &[u8], pts_us: i64) {
-        self.audio.broadcast(data);
-        self.remote_hub.push_aac(data, pts_us);
+        let audio_on = self.audio.has_subscribers();
+        let hub_on = self.remote_hub.is_requested();
+        if (!audio_on && !hub_on) || data.is_empty() {
+            return;
+        }
+        let shared = Bytes::copy_from_slice(data);
+        if audio_on {
+            self.audio.broadcast_bytes(shared.clone());
+        }
+        if hub_on {
+            self.remote_hub.push_aac_bytes(shared, pts_us);
+        }
     }
 
     fn on_log_line(&self, data: &[u8]) {
@@ -62,8 +73,18 @@ impl MediaCallbacks for CallbackState {
     }
 
     fn on_h264_access_unit(&self, data: &[u8], pts_us: i64, is_key: bool) {
-        self.webrtc.push_video(data, pts_us);
-        self.remote_hub.push_h264(data, pts_us, is_key);
+        let webrtc_on = self.webrtc.is_active();
+        let hub_on = self.remote_hub.is_requested();
+        if (!webrtc_on && !hub_on) || data.is_empty() {
+            return;
+        }
+        let shared = Bytes::copy_from_slice(data);
+        if webrtc_on {
+            self.webrtc.push_video_bytes(shared.clone(), pts_us);
+        }
+        if hub_on {
+            self.remote_hub.push_h264_bytes(shared, pts_us, is_key);
+        }
     }
 
     fn on_opus_frame(&self, data: &[u8], _pts_us: i64) {

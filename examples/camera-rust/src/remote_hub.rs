@@ -6,6 +6,7 @@ use crate::tls::{CertificateUpdate, TlsService};
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use bytes::Bytes;
 use serde::Serialize;
 use serde_json::json;
 use sha1::{Digest, Sha1};
@@ -64,7 +65,7 @@ struct FramePacket {
     flags: u16,
     pts_us: i64,
     capture_epoch_us: i64,
-    data: Vec<u8>,
+    data: Bytes,
 }
 
 pub struct HubMediaInput {
@@ -86,17 +87,34 @@ impl HubMediaInput {
         })
     }
 
+    pub fn is_requested(&self) -> bool {
+        remote_media_requested(&self.config.current())
+    }
+
     pub fn push_h264(&self, data: &[u8], pts_us: i64, is_key: bool) {
-        self.push_encoded(FRAME_H264, u16::from(is_key), pts_us, data);
+        if !self.is_requested() || data.is_empty() {
+            return;
+        }
+        self.push_h264_bytes(Bytes::copy_from_slice(data), pts_us, is_key);
+    }
+
+    pub fn push_h264_bytes(&self, data: Bytes, pts_us: i64, is_key: bool) {
+        self.push_encoded_bytes(FRAME_H264, u16::from(is_key), pts_us, data);
     }
 
     pub fn push_aac(&self, data: &[u8], pts_us: i64) {
-        self.push_encoded(FRAME_AAC, 0, pts_us, data);
+        if !self.is_requested() || data.is_empty() {
+            return;
+        }
+        self.push_aac_bytes(Bytes::copy_from_slice(data), pts_us);
     }
 
-    fn push_encoded(&self, kind: u8, flags: u16, pts_us: i64, data: &[u8]) {
-        let current = self.config.current();
-        if !remote_media_requested(&current) || data.is_empty() {
+    pub fn push_aac_bytes(&self, data: Bytes, pts_us: i64) {
+        self.push_encoded_bytes(FRAME_AAC, 0, pts_us, data);
+    }
+
+    fn push_encoded_bytes(&self, kind: u8, flags: u16, pts_us: i64, data: Bytes) {
+        if !self.is_requested() || data.is_empty() {
             return;
         }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -107,7 +125,7 @@ impl HubMediaInput {
                 flags,
                 pts_us,
                 capture_epoch_us: epoch_us(),
-                data: data.to_vec(),
+                data,
             },
         );
         self.ready.notify_one();
@@ -752,7 +770,7 @@ mod tests {
             flags: 1,
             pts_us: 123_456,
             capture_epoch_us: 1_765_000_000_123_456,
-            data: vec![1, 2, 3],
+            data: Bytes::from_static(&[1, 2, 3]),
         };
         let encoded = encode_link_packet(7, &packet);
         assert_eq!(&encoded[..4], b"CHP1");
@@ -762,7 +780,37 @@ mod tests {
             i64::from_be_bytes(encoded[24..32].try_into().unwrap()),
             packet.capture_epoch_us
         );
-        assert_eq!(&encoded[32..], packet.data);
+        assert_eq!(&encoded[32..], &packet.data[..]);
+    }
+
+    #[test]
+    fn encodes_chp1_v2_cross_repo_golden_vector() {
+        let packet = FramePacket {
+            kind: FRAME_H264,
+            flags: 1,
+            pts_us: 123_456,
+            capture_epoch_us: 1_765_000_000_123_456,
+            data: Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88]),
+        };
+        let encoded = encode_link_packet(7, &packet);
+        let hex: String = encoded.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "434850310102000100000007000000000001e240000000060006454216093240000000016588"
+        );
+    }
+
+    #[test]
+    fn push_h264_bytes_preserves_shared_allocation() {
+        let path = std::env::temp_dir().join(format!("camera-hub-zero-copy-{}.json", std::process::id()));
+        let config = Arc::new(RuntimeConfig::load(path.clone()).unwrap());
+        let media = HubMediaInput::new(config);
+        let shared = Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88]);
+        let ptr = shared.as_ptr();
+        media.push_h264_bytes(shared, 42, true);
+        let popped = media.pop_frame(Duration::ZERO).unwrap();
+        assert_eq!(popped.data.as_ptr(), ptr);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

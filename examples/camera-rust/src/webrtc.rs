@@ -49,23 +49,38 @@ pub struct WebRtcMedia {
 }
 
 impl WebRtcMedia {
+    pub fn is_active(&self) -> bool {
+        self.senders.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     pub fn push_video(&self, data: &[u8], pts_us: i64) {
+        if !self.is_active() {
+            return;
+        }
+        self.push_video_bytes(Bytes::copy_from_slice(data), pts_us);
+    }
+
+    pub fn push_video_bytes(&self, data: Bytes, pts_us: i64) {
         let senders = self.senders.lock().unwrap_or_else(|e| e.into_inner());
         let Some(senders) = senders.as_ref() else {
             return;
         };
-        let _ = senders.video.try_send(VideoFrame {
-            data: Bytes::copy_from_slice(data),
-            pts_us,
-        });
+        let _ = senders.video.try_send(VideoFrame { data, pts_us });
     }
 
     pub fn push_audio(&self, data: &[u8]) {
+        if !self.is_active() {
+            return;
+        }
+        self.push_audio_bytes(Bytes::copy_from_slice(data));
+    }
+
+    pub fn push_audio_bytes(&self, data: Bytes) {
         let senders = self.senders.lock().unwrap_or_else(|e| e.into_inner());
         let Some(senders) = senders.as_ref() else {
             return;
         };
-        let _ = senders.audio.try_send(Bytes::copy_from_slice(data));
+        let _ = senders.audio.try_send(data);
     }
 
     fn attach(&self) -> (mpsc::Receiver<VideoFrame>, mpsc::Receiver<Bytes>) {

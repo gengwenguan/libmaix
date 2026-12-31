@@ -298,3 +298,17 @@ fn allocation_contract_does_not_change_capacity_sizing() {
         println!("UT_ALLOCATION {note}");
     }
 }
+
+#[test]
+fn canonical_der_version_hash_matches_cross_repo_golden_vector() {
+    use sha2::{Digest, Sha256};
+    let der: &[u8] = &[0x30, 0x03, 0x01, 0x02, 0x03];
+    let mut digest = Sha256::new();
+    digest.update((der.len() as u32).to_be_bytes());
+    digest.update(der);
+    let hex: String = digest.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        format!("sha256:{hex}"),
+        "sha256:d4fc3efc1a09cba694b25f01205c34e9d4c3565e7737056170c8fefb472f168f"
+    );
+}

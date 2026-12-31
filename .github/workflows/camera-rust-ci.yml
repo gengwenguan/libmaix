@@ -1,0 +1,22 @@
+name: camera-rust CI
+
+on:
+  push:
+    paths:
+      - "examples/camera-rust/**"
+      - "examples/camera/mem_watchdog.sh"
+      - ".github/workflows/camera-rust-ci.yml"
+  pull_request:
+    paths:
+      - "examples/camera-rust/**"
+      - "examples/camera/mem_watchdog.sh"
+      - ".github/workflows/camera-rust-ci.yml"
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sh -n examples/camera/mem_watchdog.sh
+      - run: cargo test --manifest-path examples/camera-rust/Cargo.toml --target x86_64-unknown-linux-gnu
